@@ -1,0 +1,361 @@
+---
+title: "Tugas Besar"
+author: "Kelompok 3"
+date: "2026-11-28"
+output: html_document
+---
+
+```{r}
+library(MASS)# untuk fitdistr() sebagai pembanding validasi
+dir.create("output", showWarnings = FALSE)
+```
+
+```{r}
+#0. PENGATURAN
+file_data  <- "C:/Users/ACER/Downloads/curah_hujan_bps_bersih.csv"
+
+buang_tahun <- c(2010, 2011)
+
+nama_bulan <- c("Jan","Feb","Mar","Apr","Mei","Jun",
+                "Jul","Agu","Sep","Okt","Nov","Des")
+```
+
+```{r}
+#1. MEMBACA DAN MEMBERSIHKAN DATA
+data <- read.csv(file_data, stringsAsFactors = FALSE)
+data$curah_hujan_mm <- as.numeric(data$curah_hujan_mm)
+
+cat("Baris data awal      :", nrow(data), "\n")
+cat("Data kosong (NA)     :", sum(is.na(data$curah_hujan_mm)), "\n")
+cat("Data bernilai 0      :", sum(data$curah_hujan_mm == 0, na.rm = TRUE), "\n")
+
+dipakai <- data[!is.na(data$curah_hujan_mm), ]
+dipakai <- dipakai[!(dipakai$tahun %in% buang_tahun), ]
+
+cat("Tahun dipakai        :", paste(sort(unique(dipakai$tahun)), collapse = ", "), "\n")
+cat("Jumlah data dipakai  :", nrow(dipakai), "\n")
+
+write.csv(dipakai, "output/data_dipakai.csv", row.names = FALSE)
+```
+
+```{r}
+#2. RATA-RATA TIAP BULAN DAN BULAN TERBASAH  (perulangan FOR + IF)
+rata_bulan <- numeric(12)
+for (b in 1:12) {                                 
+  rata_bulan[b] <- mean(dipakai$curah_hujan_mm[dipakai$bulan == b])
+}
+
+#mencari nilai maksimum secara manual
+idx_max <- 1
+for (b in 2:12) {
+  if (rata_bulan[b] > rata_bulan[idx_max]) {      
+    idx_max <- b
+  }
+}
+
+cat("\nBULAN DENGAN RATA-RATA CURAH HUJAN TERTINGGI\n")
+cat(nama_bulan[idx_max], ":", round(rata_bulan[idx_max], 1), "mm\n")
+
+peringkat <- data.frame(bulan = nama_bulan, rata2_mm = round(rata_bulan, 1))
+peringkat <- peringkat[order(-peringkat$rata2_mm), ]
+peringkat$peringkat <- 1:12
+print(peringkat, row.names = FALSE)
+write.csv(peringkat, "output/peringkat_bulan.csv", row.names = FALSE)
+```
+
+```{r}
+# 3. KONSISTENSI: bulan terbasah di tiap tahun  (FOR)
+#    Hanya tahun dengan 12 bulan lengkap yang dihitung.
+n_per_tahun   <- table(dipakai$tahun)
+tahun_lengkap <- as.integer(names(n_per_tahun)[n_per_tahun == 12])
+
+bulan_terbasah <- integer(length(tahun_lengkap))
+for (i in seq_along(tahun_lengkap)) {
+  sub <- dipakai[dipakai$tahun == tahun_lengkap[i], ]
+  bulan_terbasah[i] <- sub$bulan[which.max(sub$curah_hujan_mm)]
+}
+
+tabel_terbasah <- data.frame(tahun = tahun_lengkap,
+                             bulan_terbasah = nama_bulan[bulan_terbasah])
+frekuensi <- table(factor(bulan_terbasah, levels = 1:12, labels = nama_bulan))
+
+cat("\nBULAN TERBASAH PER TAHUN\n")
+print(tabel_terbasah, row.names = FALSE)
+cat("\nFrekuensi menjadi bulan terbasah (dari", length(tahun_lengkap), "tahun):\n")
+print(frekuensi[frekuensi > 0])
+write.csv(tabel_terbasah, "output/bulan_terbasah_per_tahun.csv", row.names = FALSE)
+```
+
+```{r}
+#4. FUNGSI NEWTON-RAPHSON UNTUK MLE GAMMA  (perulangan WHILE)
+
+gamma_nr <- function(x, tol = 1e-8, max_iter = 100) {
+  x <- x[!is.na(x) & x > 0]
+  n <- length(x)
+  if (n < 2) stop("Data terlalu sedikit")
+
+  s <- log(mean(x)) - mean(log(x))
+  k <- (3 - s + sqrt((s - 3)^2 + 24 * s)) / (12 * s)
+
+  riwayat   <- data.frame()
+  iter      <- 0
+  konvergen <- FALSE
+
+  while (iter < max_iter) {
+    iter    <- iter + 1
+    f       <- log(k) - digamma(k) - s
+    fp      <- 1 / k - trigamma(k)
+    k_baru  <- k - f / fp
+    selisih <- abs(k_baru - k)
+
+    riwayat <- rbind(riwayat,
+                     data.frame(iterasi = iter, k_lama = k, f_k = f,
+                                k_baru = k_baru, selisih = selisih))
+
+    if (!is.finite(k_baru) || k_baru <= 0) break
+    k <- k_baru
+    if (selisih < tol) {
+      konvergen <- TRUE
+      break
+    }
+  }
+
+  list(shape = k, scale = mean(x) / k, n = n,
+       iterasi = iter, konvergen = konvergen, riwayat = riwayat)
+}
+```
+
+```{r}
+#5. ESTIMASI PER BULAN + VALIDASI  (FOR di dalamnya memanggil WHILE)
+hasil_bulan <- data.frame()
+
+for (b in 1:12) {                                 
+  x_b   <- dipakai$curah_hujan_mm[dipakai$bulan == b]
+  x_pos <- x_b[x_b > 0]
+  est   <- gamma_nr(x_b)
+
+  ks <- suppressWarnings(
+    ks.test(x_pos, "pgamma", shape = est$shape, scale = est$scale)
+  )
+  fd <- tryCatch(fitdistr(x_pos, "gamma"), error = function(e) NULL)
+  shape_fd <- if (is.null(fd)) NA else unname(fd$estimate["shape"])
+
+  hasil_bulan <- rbind(hasil_bulan, data.frame(
+    bulan     = nama_bulan[b],
+    n         = est$n,
+    rata2_mm  = round(mean(x_b), 1),
+    shape     = round(est$shape, 3),
+    scale     = round(est$scale, 2),
+    iterasi   = est$iterasi,
+    konvergen = est$konvergen,
+    shape_fitdistr = round(shape_fd, 3),
+    CV        = round(1 / sqrt(est$shape), 2),
+    ks_p      = round(ks$p.value, 3)
+  ))
+}
+
+cat("\nESTIMASI GAMMA PER BULAN\n")
+print(hasil_bulan, row.names = FALSE)
+write.csv(hasil_bulan, "output/estimasi_per_bulan.csv", row.names = FALSE)
+#CV = 1/sqrt(shape): makin besar, makin tidak menentu curah hujan bulan itu.
+```
+
+```{r}
+#6. ESTIMASI DATA GABUNGAN + TABEL ITERASI
+hasil_all <- gamma_nr(dipakai$curah_hujan_mm)
+fit_all   <- fitdistr(dipakai$curah_hujan_mm[dipakai$curah_hujan_mm > 0], "gamma")
+
+cat("\nDATA GABUNGAN (semua bulan)\n")
+cat("Shape :", round(hasil_all$shape, 5), "| fitdistr:",
+    round(unname(fit_all$estimate["shape"]), 5), "\n")
+cat("Scale :", round(hasil_all$scale, 4), "| fitdistr:",
+    round(1 / unname(fit_all$estimate["rate"]), 4), "\n")
+cat("Iterasi:", hasil_all$iterasi, "| Konvergen:", hasil_all$konvergen, "\n\n")
+print(hasil_all$riwayat, digits = 10)
+write.csv(hasil_all$riwayat, "output/tabel_iterasi.csv", row.names = FALSE)
+```
+
+```{r}
+#Visualisasi
+if (!requireNamespace("ggplot2", quietly = TRUE)) install.packages("ggplot2")
+library(ggplot2)
+
+dir.create("output/visual", showWarnings = FALSE, recursive = TRUE)
+
+nama_bulan <- c("Jan","Feb","Mar","Apr","Mei","Jun",
+                "Jul","Agu","Sep","Okt","Nov","Des")
+
+#0. MEMBACA HASIL DARI SCRIPT UTAMA
+dipakai  <- read.csv("output/data_dipakai.csv")
+est      <- read.csv("output/estimasi_per_bulan.csv")
+iter     <- read.csv("output/tabel_iterasi.csv")
+terbasah <- read.csv("output/bulan_terbasah_per_tahun.csv")
+
+dipakai$bulan_f <- factor(nama_bulan[dipakai$bulan], levels = nama_bulan)
+periode <- paste0(min(dipakai$tahun), "-", max(dipakai$tahun))
+sumber  <- "Sumber: BPS Provinsi Lampung (diolah)"
+
+tema <- theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.caption = element_text(color = "grey40"),
+        legend.position = "bottom")
+```
+
+```{r}
+#1. PERINGKAT RATA-RATA BULANAN (diwarnai per kategori)
+#    Kategori sederhana berdasarkan rata-rata, BUKAN klasifikasi resmi.
+rata <- aggregate(curah_hujan_mm ~ bulan, data = dipakai, FUN = mean)
+rata$bulan_f <- factor(nama_bulan[rata$bulan], levels = nama_bulan)
+
+lab_kat <- c("Basah (>= 150 mm)", "Peralihan (100-150 mm)", "Kering (< 100 mm)")
+rata$kategori <- ifelse(rata$curah_hujan_mm >= 150, lab_kat[1],
+                 ifelse(rata$curah_hujan_mm >= 100, lab_kat[2], lab_kat[3]))
+rata$kategori <- factor(rata$kategori, levels = lab_kat)
+
+warna_kat <- c("#2C7FB8", "#FDB863", "#D95F0E")
+names(warna_kat) <- lab_kat
+
+p1 <- ggplot(rata, aes(bulan_f, curah_hujan_mm, fill = kategori)) +
+  geom_col(width = 0.75) +
+  geom_text(aes(label = round(curah_hujan_mm)), vjust = -0.4, size = 4) +
+  scale_fill_manual(values = warna_kat, name = "Kategori") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Rata-rata Curah Hujan Bulanan, Provinsi Lampung",
+       subtitle = paste("Periode", periode, "| kategori berdasarkan rata-rata bulanan"),
+       x = "Bulan", y = "Rata-rata curah hujan (mm)", caption = sumber) +
+  tema
+ggsave("output/visual/01_peringkat_bulan.png", p1, width = 10, height = 6, dpi = 300)
+```
+
+```{r}
+#2. HEATMAP TAHUN x BULAN
+grid <- expand.grid(tahun = sort(unique(dipakai$tahun)), bulan = 1:12)
+hm <- merge(grid, dipakai[, c("tahun", "bulan", "curah_hujan_mm")],
+            by = c("tahun", "bulan"), all.x = TRUE)
+hm$bulan_f <- factor(nama_bulan[hm$bulan], levels = nama_bulan)
+hm$tahun_f <- factor(hm$tahun, levels = rev(sort(unique(hm$tahun))))
+hm$teks    <- ifelse(is.na(hm$curah_hujan_mm), "", round(hm$curah_hujan_mm))
+hm$warna_teks <- ifelse(!is.na(hm$curah_hujan_mm) & hm$curah_hujan_mm > 250,
+                        "white", "black")
+
+p2 <- ggplot(hm, aes(bulan_f, tahun_f, fill = curah_hujan_mm)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = teks, color = warna_teks), size = 3.2) +
+  scale_color_identity() +
+  scale_fill_gradient(low = "#F7FBFF", high = "#08519C",
+                      na.value = "grey85", name = "mm") +
+  labs(title = "Curah Hujan Bulanan per Tahun",
+       subtitle = "Abu-abu = tidak ada data",
+       x = "Bulan", y = "Tahun", caption = sumber) +
+  tema + theme(panel.grid = element_blank(), legend.position = "right")
+ggsave("output/visual/02_heatmap_tahun_bulan.png", p2, width = 11, height = 7, dpi = 300)
+```
+
+```{r}
+#3. SEBARAN ANTAR TAHUN (boxplot + titik data + rata-rata)
+p3 <- ggplot(dipakai, aes(bulan_f, curah_hujan_mm)) +
+  geom_boxplot(fill = "#C6DBEF", color = "#08519C",
+               outlier.shape = NA, width = 0.6) +
+  geom_jitter(width = 0.12, alpha = 0.6, size = 1.8, color = "#08519C") +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3.5,
+               fill = "firebrick", color = "white") +
+  labs(title = "Sebaran Curah Hujan Bulanan Antar Tahun",
+       subtitle = "Titik = data tiap tahun | berlian merah = rata-rata",
+       x = "Bulan", y = "Curah hujan (mm)", caption = sumber) +
+  tema
+ggsave("output/visual/03_boxplot_bulan.png", p3, width = 10, height = 6, dpi = 300)
+```
+
+```{r}
+#4. FREKUENSI MENJADI BULAN TERBASAH (lengkap dengan tahunnya)
+frek <- as.data.frame(table(factor(terbasah$bulan_terbasah, levels = nama_bulan)))
+names(frek) <- c("bulan", "jumlah")
+frek$bulan <- as.character(frek$bulan)
+
+label_tahun <- aggregate(tahun ~ bulan_terbasah, data = terbasah,
+                         FUN = function(x) paste(x, collapse = "\n"))
+frek <- merge(frek, label_tahun, by.x = "bulan", by.y = "bulan_terbasah", all.x = TRUE)
+frek$bulan <- factor(frek$bulan, levels = nama_bulan)
+frek$label <- ifelse(frek$jumlah > 0, paste0(frek$jumlah, " tahun\n", frek$tahun), "")
+
+p4 <- ggplot(frek, aes(bulan, jumlah)) +
+  geom_col(fill = "darkorange", width = 0.7) +
+  geom_text(aes(label = label), vjust = -0.2, size = 3.2, lineheight = 0.9) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.6))) +
+  labs(title = "Seberapa Sering Tiap Bulan Menjadi Bulan Terbasah",
+       subtitle = paste("Dari", nrow(terbasah), "tahun dengan data 12 bulan lengkap"),
+       x = "Bulan", y = "Jumlah tahun", caption = sumber) +
+  tema
+ggsave("output/visual/04_frekuensi_terbasah.png", p4, width = 10, height = 6, dpi = 300)
+```
+
+```{r}
+#5. HASIL NEWTON-RAPHSON: KURVA GAMMA DI ATAS DATA (4 bulan contoh)
+pilih <- c("Feb", "Mei", "Jul", "Sep")
+lab_panel <- paste0(pilih, " (shape = ",
+                    round(est$shape[match(pilih, est$bulan)], 2), ")")
+
+dat_p <- dipakai[dipakai$bulan %in% match(pilih, nama_bulan), ]
+dat_p$panel <- factor(nama_bulan[dat_p$bulan], levels = pilih, labels = lab_panel)
+
+x_seq <- seq(1, 500, length.out = 400)
+kurva <- do.call(rbind, lapply(pilih, function(b) {
+  r <- est[est$bulan == b, ]
+  data.frame(bulan = b, x = x_seq,
+             dens = dgamma(x_seq, shape = r$shape, scale = r$scale))
+}))
+kurva$panel <- factor(kurva$bulan, levels = pilih, labels = lab_panel)
+
+p5 <- ggplot() +
+  geom_histogram(data = dat_p,
+                 aes(x = curah_hujan_mm, y = after_stat(density)),
+                 bins = 8, fill = "grey80", color = "white") +
+  geom_line(data = kurva, aes(x = x, y = dens),
+            color = "firebrick", linewidth = 1.1) +
+  facet_wrap(~ panel, scales = "free_y", nrow = 2) +
+  labs(title = "Kurva Gamma Hasil Newton-Raphson pada Data Bulanan",
+       subtitle = "Bulan basah (shape besar) hampir simetris; bulan kering (shape kecil) sangat condong",
+       x = "Curah hujan (mm)", y = "Kepadatan", caption = sumber) +
+  tema
+ggsave("output/visual/05_kurva_gamma_bulan.png", p5, width = 11, height = 7, dpi = 300)
+```
+
+```{r}
+#6. KETIDAKPASTIAN HUJAN PER BULAN (koefisien variasi)
+est$bulan_f <- factor(est$bulan, levels = nama_bulan)
+
+p6 <- ggplot(est, aes(bulan_f, CV, fill = CV)) +
+  geom_col(width = 0.75) +
+  geom_text(aes(label = sprintf("%.2f", CV)), vjust = -0.4, size = 4) +
+  scale_fill_gradient(low = "#9ECAE1", high = "#D94801", guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Ketidakpastian Curah Hujan per Bulan",
+       subtitle = "CV = 1 / sqrt(shape); makin besar makin tidak menentu antar tahun",
+       x = "Bulan", y = "Koefisien variasi (CV)", caption = sumber) +
+  tema
+ggsave("output/visual/06_ketidakpastian_cv.png", p6, width = 10, height = 6, dpi = 300)
+```
+
+```{r}
+#7. KONVERGENSI NEWTON-RAPHSON (data gabungan)
+iter$log_selisih <- log10(iter$selisih)
+iter$teks <- format(iter$selisih, digits = 3, scientific = TRUE)
+
+p7 <- ggplot(iter, aes(iterasi, log_selisih)) +
+  geom_hline(yintercept = log10(1e-8), linetype = "dashed", color = "red") +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  geom_point(size = 3.5, color = "darkgreen") +
+  geom_text(aes(label = teks), vjust = -1.1, size = 4) +
+  annotate("text", x = max(iter$iterasi), y = log10(1e-8),
+           label = "toleransi 1e-8", color = "red", hjust = 1, vjust = 1.6) +
+  scale_x_continuous(breaks = iter$iterasi) +
+  scale_y_continuous(expand = expansion(mult = 0.2)) +
+  labs(title = "Konvergensi Newton-Raphson (Estimasi Shape Gamma)",
+       subtitle = "Selisih antar iterasi turun sangat cepat (konvergensi kuadratik)",
+       x = "Iterasi", y = "log10 |k baru - k lama|",
+       caption = "Angka di atas titik = selisih antar iterasi") +
+  tema
+ggsave("output/visual/07_konvergensi.png", p7, width = 9, height = 6, dpi = 300)
+
+cat("Selesai. 7 grafik tersimpan di folder 'output/visual/'.\n")
+```
